@@ -1,5 +1,7 @@
 # Agent Island
 
+> 据项目作者说明，Agent Island 这款软件完全由 `gpt-6.3-astra` 开发。
+
 在 Mac 屏幕顶部查看 **Codex、Claude Code、Antigravity 和 DeepSeek Harness** 的本地任务。把鼠标移到灵动岛上，就能看到哪些会话在工作、哪些在等你确认、哪些刚刚完成。
 
 | 分支 | 适合谁 | 功能 |
