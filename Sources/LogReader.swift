@@ -107,6 +107,7 @@ final class LogReader {
 
     var session: Session
     private(set) var hasState = false
+    private var turnID = ""
     private var history = History()
     private var checkpoint = 0
     private var pending = History()
@@ -127,7 +128,8 @@ final class LogReader {
         fraction.date(from: raw) ?? iso.date(from: raw) ?? session.updated
     }
 
-    private func phase(_ value: Phase, _ description: String = "", at date: Date? = nil) {
+    private func phase(_ value: Phase, _ description: String = "", at date: Date? = nil, starting: Bool = false) {
+        if !starting && value.isActive && hasState && !session.phase.isActive { return }
         hasState = true
         session.phase = value
         session.action = description.singleLine
@@ -202,13 +204,22 @@ final class LogReader {
             }
             if !p.string("model").isEmpty { session.model = p.string("model") }
         case "event_msg":
+            let id = p.string("turn_id")
+            if (type == "task_complete" || type == "turn_aborted") && !turnID.isEmpty && !id.isEmpty && id != turnID {
+                return
+            }
             switch type {
             case "task_started":
+                turnID = id
                 session.started = time(row.string("timestamp"))
-                phase(.thinking)
+                phase(.thinking, starting: true)
             case "user_message":
                 if session.title.isEmpty { session.title = p.string("message").singleLine }
-                phase(.thinking)
+                if !session.phase.isActive {
+                    turnID = id
+                    session.started = time(row.string("timestamp"))
+                }
+                phase(.thinking, starting: true)
             case "agent_message":
                 phase(.working)
             case "task_complete":

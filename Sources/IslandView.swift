@@ -20,8 +20,12 @@ extension Color {
 
 struct CodexBadge: View {
     var size: CGFloat = 16
+    private static let icon = Bundle.main.url(forResource: "codex", withExtension: "png")
+        .flatMap { NSImage(contentsOf: $0) }
+
     var body: some View {
-        Image("codex").resizable().interpolation(.high)
+        (Self.icon.map { Image(nsImage: $0) } ?? Image(systemName: "terminal"))
+            .resizable().interpolation(.high)
             .frame(width: size, height: size)
             .clipShape(RoundedRectangle(cornerRadius: size * 0.25, style: .continuous))
             .accessibilityLabel("Codex")
@@ -126,7 +130,7 @@ struct IslandView: View {
                 VStack(spacing: 0) {
                     Header().frame(height: state.top)
                     switch state.page {
-                    case .tasks: TaskList()
+                    case .tasks: TaskList().id(state.listRevision)
                     case .stats: Reports()
                     case .settings: Preferences()
                     case .compact: EmptyView()
@@ -305,6 +309,7 @@ private struct TaskList: View {
                             }
                         }
                     }
+                    .id(active.map(\.key))
                 }.scrollIndicators(.never).scrollBounceBehavior(.basedOnSize)
                     .frame(height: state.listHeight)
             }

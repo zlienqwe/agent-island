@@ -9,6 +9,7 @@ final class Island: ObservableObject {
     @Published var page = Page.compact { didSet { layout?() } }
     @Published var pinned = false { didSet { layout?() } }
     @Published var snapshot = Snapshot() { didSet { layout?() } }
+    @Published var listRevision = 0
     @Published var notice = ""
     @Published var camera: CGFloat = 0
     @Published var top: CGFloat = 38
@@ -150,12 +151,22 @@ private final class IslandHost<Content: View>: NSHostingView<Content> {
     var pointerChanged: (() -> Void)?
     private var tracking: NSTrackingArea?
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
+        let rect = bounds.insetBy(dx: 10, dy: 0)
+        guard tracking?.rect != rect else { return }
+        DispatchQueue.main.async { [weak self] in self?.syncPointerArea() }
+    }
+
+    func syncPointerArea(force: Bool = false) {
+        let rect = bounds.insetBy(dx: 10, dy: 0)
+        guard force || tracking?.rect != rect else { return }
         if let tracking { removeTrackingArea(tracking) }
         tracking = nil
         guard bounds.width > 20, bounds.height > 0 else { return }
-        let area = NSTrackingArea(rect: bounds.insetBy(dx: 10, dy: 0),
+        let area = NSTrackingArea(rect: rect,
                                   options: [.mouseEnteredAndExited, .activeAlways], owner: self, userInfo: nil)
         tracking = area
         addTrackingArea(area)
@@ -178,6 +189,9 @@ private final class Delegate: NSObject, NSApplicationDelegate {
                                     backing: .buffered, defer: false)
     private var status: NSStatusItem?
     private var hoverWork: DispatchWorkItem?
+    private var restoreWork: DispatchWorkItem?
+    private var restorePointer: (() -> Void)?
+    private var layoutPending = false
     private var target = NSRect.zero
     private var previousPage = Page.compact
 
@@ -198,17 +212,25 @@ private final class Delegate: NSObject, NSApplicationDelegate {
         panel.acceptsMouseMovedEvents = true
         panel.isMovable = false
         panel.appearance = NSAppearance(named: .darkAqua)
+        reposition()
         let hosting = IslandHost(rootView: IslandView().environmentObject(state))
         hosting.sizingOptions = []
         hosting.pointerChanged = { [weak self] in self?.hover() }
+        restorePointer = { [weak hosting] in hosting?.syncPointerArea(force: true) }
         panel.contentView = hosting
-        state.layout = { [weak self] in self?.reposition() }
-        reposition()
+        state.layout = { [weak self] in self?.scheduleLayout() }
         panel.orderFrontRegardless()
         createMenu()
         state.start()
-        NotificationCenter.default.addObserver(self, selector: #selector(displayChanged),
+        NotificationCenter.default.addObserver(self, selector: #selector(displayChanged(_:)),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification,
+                     NSWorkspace.sessionDidBecomeActiveNotification] {
+            workspace.addObserver(self, selector: #selector(resumeSession(_:)), name: name, object: nil)
+        }
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(resumeSession(_:)),
+            name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, panel.isKeyWindow else { return event }
             if event.keyCode == 53 { state.show(.compact); return nil }
@@ -216,9 +238,36 @@ private final class Delegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func displayChanged() { reposition() }
+    @objc private func displayChanged(_ notification: Notification) { scheduleLayout() }
 
-    private func reposition() {
+    private func scheduleLayout() {
+        guard !layoutPending else { return }
+        layoutPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            layoutPending = false
+            reposition()
+        }
+    }
+
+    @objc private func resumeSession(_ notification: Notification) {
+        restoreWork?.cancel()
+        hoverWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            state.navigation.cancelMenu()
+            state.suppressHover = false
+            state.listRevision += 1
+            state.monitor.refresh()
+            reposition(restoring: true)
+            restorePointer?()
+            panel.orderFrontRegardless()
+        }
+        restoreWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+    }
+
+    private func reposition(restoring: Bool = false) {
         guard let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.screens.first else { return }
         let notch = screen.safeAreaInsets.top
         let left = screen.auxiliaryTopLeftArea?.maxX
@@ -249,10 +298,12 @@ private final class Delegate: NSObject, NSApplicationDelegate {
         if state.windowSize != size { state.windowSize = size }
         let changed = previousPage != state.page
         previousPage = state.page
-        if rect != target {
+        if restoring || rect != target || panel.frame != rect {
             target = rect
-            let animate = (changed || (state.page == .compact && !panel.frame.isEmpty && panel.isVisible)) && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            panel.setFrame(rect, display: true, animate: animate)
+            let animate = !restoring && panel.isVisible && (changed || state.page == .compact)
+                && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            panel.setFrame(rect, display: animate, animate: animate)
+            panel.contentView?.needsDisplay = true
             panel.invalidateShadow()
         }
         if changed {

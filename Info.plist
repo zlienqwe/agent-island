@@ -7,9 +7,9 @@
     <key>CFBundleExecutable</key><string>AgentIsland</string>
     <key>CFBundleIconFile</key><string>Island</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleVersion</key><string>8</string>
+    <key>CFBundleVersion</key><string>9</string>
     <key>NSAppleEventsUsageDescription</key><string>点击 CLI 条目时，按终端设备号选中对应的 iTerm2 或终端标签页。</string>
-    <key>CFBundleShortVersionString</key><string>1.2.0</string>
+    <key>CFBundleShortVersionString</key><string>1.2.1</string>
     <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
     <key>LSMinimumSystemVersion</key><string>26.0</string>
     <key>LSUIElement</key><true/>

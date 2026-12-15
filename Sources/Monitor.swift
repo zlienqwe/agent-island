@@ -74,6 +74,36 @@ private struct TaskArchive: Codable, Equatable {
     var legacy = Set<String>()
 }
 
+private struct LatestTurn {
+    let status: String
+    let start: Date
+    let end: Date
+    let offset: Int
+
+    func reconcile(_ task: inout Session) {
+        guard task.started.timeIntervalSince(start) < 1 else { return }
+        switch status {
+        case "completed" where end >= start:
+            task.phase = .completed
+            if task.finishedAt.map({ !(0..<1).contains($0.timeIntervalSince(end)) }) ?? true {
+                task.finishedAt = end
+            }
+            task.action = ""
+        case "inProgress":
+            if !task.phase.isActive || task.started < start {
+                task.phase = .thinking
+                task.action = ""
+            }
+            task.finishedAt = nil
+        case "interrupted", "failed":
+            task.phase = .idle
+            task.finishedAt = nil
+        default: return
+        }
+        task.started = max(task.started, start)
+    }
+}
+
 final class Monitor {
     private let queue = DispatchQueue(label: "local.agentisland.index", qos: .utility)
     private let started = Date()
@@ -202,8 +232,10 @@ final class Monitor {
             }
             return task
         }.sorted {
-            if $0.phase != $1.phase { return $0.phase.rank < $1.phase.rank }
-            return $0.updated == $1.updated ? $0.key < $1.key : $0.updated > $1.updated
+            if $0.phase.isActive != $1.phase.isActive { return $0.phase.isActive }
+            let left = $0.phase.isActive ? $0.started : $0.updated
+            let right = $1.phase.isActive ? $1.started : $1.updated
+            return left == right ? $0.key < $1.key : left > right
         }
     }
 
@@ -281,6 +313,7 @@ final class Monitor {
         guard stamp > (archive.dismissed[key] ?? .distantPast) else { return }
         if session.phase == .completed {
             guard retained || snapshot.updated.timeIntervalSince(stamp) <= lookback else { return }
+            if let old, old.phase.isActive && old.started > stamp && old.started > session.started { return }
             if let last = old?.finishedAt, last > stamp { return }
             var task = session
             task.updated = stamp
@@ -292,6 +325,7 @@ final class Monitor {
                 snapshot.newlyFinished.append(task)
             }
         } else if session.phase.isActive {
+            if let finished = old?.finishedAt, session.started <= finished { return }
             guard retained || locked.contains(key) || snapshot.updated.timeIntervalSince(session.updated) < quietAfter else { return }
             archive.rows[key] = session
             archive.dismissed[key] = nil
@@ -304,8 +338,7 @@ final class Monitor {
         let roots = Codex.roots
         let base = roots[0].deletingLastPathComponent()
         let db = base.appendingPathComponent("state_5.sqlite")
-        let folder = base.appendingPathComponent("thread-writer-locks")
-        let names = (try? fm.contentsOfDirectory(atPath: folder.path)) ?? []
+        let names = (try? fm.contentsOfDirectory(atPath: Codex.writerLocks.path)) ?? []
         let current = Set(names.filter { $0.hasSuffix(".lock") }.map { String($0.dropLast(5)) }
             .filter { UUID(uuidString: $0) != nil })
         let full = now.timeIntervalSince(refreshDate) >= 180 || now < refreshDate
@@ -447,6 +480,26 @@ final class Monitor {
         rebuild = snapshot.indexing
     }
 
+    private func latestTurns() -> [String: LatestTurn] {
+        let keys = watched.compactMap { UUID(uuidString: $0)?.uuidString.lowercased() }
+        guard !keys.isEmpty else { return [:] }
+        let db = Codex.roots[0].deletingLastPathComponent().appendingPathComponent("thread_history_1.sqlite")
+        let sql = """
+            SELECT p.thread_id, t.status, t.started_at, t.completed_at, p.next_rollout_byte_offset
+            FROM thread_history_projection_state p
+            JOIN thread_turns t ON t.rowid = (
+                SELECT rowid FROM thread_turns WHERE thread_id = p.thread_id ORDER BY rollout_ordinal DESC LIMIT 1
+            )
+            WHERE p.thread_id IN ('\(keys.joined(separator: "','"))') AND t.started_at > 0
+            """
+        var turns = [String: LatestTurn]()
+        let ok = query(db, sql) { row in
+            turns[row.text(0)] = LatestTurn(status: row.text(1), start: row.date(2),
+                                            end: row.date(3), offset: row.number(4))
+        }
+        return ok ? turns : [:]
+    }
+
     private func scanCodex(_ snapshot: inout Snapshot) {
         let now = snapshot.updated
         let success = codexRecords(now)
@@ -457,6 +510,7 @@ final class Monitor {
         info.sessions = max(records.count, recordCount)
         info.missingUsage += info.sessions - records.count
         var liveFiles = Set<URL>()
+        let turns = latestTurns()
         for key in watched {
             guard let record = records[key] else { continue }
             let session = item(for: record)
@@ -469,12 +523,16 @@ final class Monitor {
                 if !record.cwd.isEmpty { task.cwd = record.cwd }
                 if task.created == .distantPast { task.created = record.created }
                 task.updated = max(record.date, readers[file]?.date ?? record.date)
+                // The projection can lag a growing rollout. Only reconcile the same file revision.
+                if file.pathExtension == "jsonl", let turn = turns[key], turn.offset == readers[file]?.size {
+                    turn.reconcile(&task)
+                }
                 history = reader.result
                 if history.days.isEmpty || (!task.phase.isActive && task.updated.timeIntervalSince(record.date) < 1) {
                     if history.reconcile(to: record.tokens, on: record.date) { info.estimatedDates += 1 }
                 }
                 task.tokens = history.total
-                if reader.hasState {
+                if reader.hasState || task.phase != .idle {
                     if record.archived && task.phase.isActive { task.phase = .idle }
                     collect(task, &snapshot)
                 }

@@ -6,22 +6,13 @@ enum Codex {
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
         return ["sessions", "archived_sessions"].map { base.appendingPathComponent($0) }
     }()
+    static let writerLocks = roots[0].deletingLastPathComponent().appendingPathComponent("thread-writer-locks")
 }
 
 enum Phase: String, Codable {
     case thinking = "思考中", working = "工作中", quiet = "等待更新", completed = "已完成", idle = "已结束"
 
     var isActive: Bool { self != .completed && self != .idle }
-
-    var rank: Int {
-        switch self {
-        case .thinking: return 0
-        case .working: return 1
-        case .quiet: return 2
-        case .completed: return 3
-        case .idle: return 4
-        }
-    }
 }
 
 struct Usage: Codable, Equatable {
