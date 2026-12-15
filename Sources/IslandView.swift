@@ -1,8 +1,20 @@
 import SwiftUI
 
+extension Provider {
+    var color: Color {
+        switch self {
+        case .claude: return Color(red: 0.98, green: 0.5, blue: 0.28)
+        case .deepseek: return Color(red: 0.34, green: 0.59, blue: 1)
+        case .codex: return Color(white: 0.96)
+        case .gravity: return Color(red: 0.28, green: 0.8, blue: 1)
+        }
+    }
+}
+
 extension Phase {
     var color: Color {
         switch self {
+        case .waiting: return Color(red: 1, green: 0.69, blue: 0.31)
         case .thinking: return Color(red: 0.71, green: 0.54, blue: 1)
         case .working: return Color(red: 0.37, green: 0.9, blue: 0.92)
         case .quiet: return .orange
@@ -18,17 +30,20 @@ extension Color {
     static let live = Color(red: 0.28, green: 0.85, blue: 0.48)
 }
 
-struct CodexBadge: View {
+struct Badge: View {
+    let provider: Provider
     var size: CGFloat = 16
-    private static let icon = Bundle.main.url(forResource: "codex", withExtension: "png")
-        .flatMap { NSImage(contentsOf: $0) }
+    private static let icons = Provider.allCases.reduce(into: [Provider: NSImage]()) { result, source in
+        result[source] = Bundle.main.url(forResource: source.rawValue, withExtension: "png")
+            .flatMap { NSImage(contentsOf: $0) }
+    }
 
     var body: some View {
-        (Self.icon.map { Image(nsImage: $0) } ?? Image(systemName: "terminal"))
+        (Self.icons[provider].map { Image(nsImage: $0) } ?? Image(systemName: "terminal"))
             .resizable().interpolation(.high)
             .frame(width: size, height: size)
             .clipShape(RoundedRectangle(cornerRadius: size * 0.25, style: .continuous))
-            .accessibilityLabel("Codex")
+            .accessibilityLabel(provider.fullName)
     }
 }
 
@@ -104,6 +119,10 @@ private struct Shell: Shape {
 struct IslandView: View {
     @EnvironmentObject var state: Island
     private var compact: Bool { state.page == .compact }
+    private var review: Review? {
+        if case .review(let id) = state.page { return state.reviews.first { $0.id == id } }
+        return nil
+    }
     var body: some View {
         ZStack(alignment: .top) {
             Rectangle().fill(.ultraThinMaterial)
@@ -128,10 +147,11 @@ struct IslandView: View {
                 }
             } else {
                 VStack(spacing: 0) {
-                    Header().frame(height: state.top)
+                    Header(review: review).frame(height: state.top)
                     switch state.page {
                     case .tasks: TaskList().id(state.listRevision)
-                    case .stats: Reports()
+                    case .stats(let source): Reports(source: source)
+                    case .review: if let review { ReviewView(request: review).id(review.id) }
                     case .settings: Preferences()
                     case .compact: EmptyView()
                     }
@@ -141,13 +161,13 @@ struct IslandView: View {
         }
         .frame(width: state.windowSize.width, height: state.windowSize.height, alignment: .top)
         .clipShape(Shell(compact: compact))
-        .overlay(Shell(compact: compact).stroke(.white.opacity(0.22), lineWidth: 1))
+        .overlay(Shell(compact: compact).stroke(review != nil ? Phase.waiting.color.opacity(0.5) : .white.opacity(0.22), lineWidth: 1))
         .overlay(alignment: .bottom) {
             if !state.notice.isEmpty && !compact {
                 Text(state.notice).padding(.horizontal, 14).padding(.vertical, 7)
                     .background(.black.opacity(0.95), in: Capsule()).padding(.bottom, 8)
                     .allowsHitTesting(false)
-            } else if !compact && !state.recent.isEmpty {
+            } else if !compact && review == nil && !state.recent.isEmpty {
                 CompletionLabel().padding(.horizontal, 14).padding(.vertical, 7)
                     .frame(maxWidth: 330)
                     .background(.black.opacity(0.96), in: Capsule()).padding(.bottom, 8)
@@ -176,6 +196,7 @@ private struct CompactView: View {
     var body: some View {
         let tasks = state.activeSessions
         let phase = tasks.first?.phase ?? .idle
+        let visible = Provider.allCases.filter { source in tasks.contains(where: { $0.provider == source }) }
         Button { state.show(.tasks) } label: {
             HStack(spacing: 0) {
                 Orb(phase: phase, size: 17).id(phase)
@@ -186,7 +207,17 @@ private struct CompactView: View {
                     Capsule().fill(.white.opacity(0.18)).frame(width: 1, height: 14)
                 }
                 HStack(spacing: 5) {
-                    CodexBadge(size: 18)
+                    if visible.isEmpty {
+                        Image(systemName: "waveform").foregroundStyle(.secondary)
+                    } else {
+                        HStack(spacing: -7) {
+                            ForEach(Array(visible.prefix(3).enumerated()), id: \.element) { i, source in
+                                Badge(provider: source, size: 18)
+                                    .background(.black, in: RoundedRectangle(cornerRadius: 5))
+                                    .zIndex(Double(3 - i))
+                            }
+                        }
+                    }
                     Text("\(tasks.count)").foregroundStyle(phase.color).font(.system(size: 14, weight: .bold, design: .rounded))
                 }.frame(width: state.camera > 0 ? 65 : 80)
             }
@@ -200,18 +231,26 @@ private struct CompactView: View {
 
 private struct Header: View {
     @EnvironmentObject var state: Island
+    let review: Review?
     var body: some View {
         HStack(spacing: 8) {
             if state.page == .tasks {
-                Button { state.show(.stats) } label: {
+                Button { state.show(.stats(nil)) } label: {
                     HStack(spacing: 6) {
-                        CodexBadge()
-                        Text("Codex · \(state.activeSessions.count) 活跃")
+                        Circle().strokeBorder(state.snapshot.online > 0 ? Color.live : .secondary, lineWidth: 2.3)
+                            .frame(width: 12, height: 12)
+                        Text("来源 \(state.snapshot.online) · \(state.activeSessions.count) 活跃")
                         Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold)).foregroundStyle(Color.dim)
                     }.frame(height: 25).padding(.horizontal, 10)
                 }
                 .buttonStyle(GlassButton())
-                .help("查看 Codex 用量")
+                .help("查看用量总览 · 来源数表示本地记录目录可读")
+            } else if review != nil {
+                RoundButton(symbol: "chevron.left", help: "返回任务") { state.show(.tasks) }
+                HStack(spacing: 5) {
+                    Circle().fill(Phase.waiting.color).frame(width: 6, height: 6)
+                    Text("待确认").foregroundStyle(Phase.waiting.color)
+                }
             } else {
                 Button { state.show(state.page == .settings ? state.lastPage : .tasks) } label: {
                     HStack(spacing: 5) {
@@ -224,8 +263,10 @@ private struct Header: View {
             if state.page == .tasks {
                 RoundButton(symbol: "capsule", help: "收起为紧凑状态") { state.show(.compact) }
             }
-            RoundButton(symbol: state.pinned ? "pin.fill" : "pin", help: state.pinned ? "取消固定" : "固定展开",
-                        active: state.pinned) { state.pinned.toggle() }
+            if review == nil {
+                RoundButton(symbol: state.pinned ? "pin.fill" : "pin", help: state.pinned ? "取消固定" : "固定展开",
+                            active: state.pinned) { state.pinned.toggle() }
+            }
             RoundButton(symbol: "chevron.up", help: "收起") { state.show(.compact) }
         }
     }
@@ -263,15 +304,16 @@ private struct TaskList: View {
         let items = state.sessions
         let active = state.activeSessions
         let finished = state.completedSessions
-        let waiting = active.filter { $0.phase == .quiet }.count
+        let quiet = active.filter { $0.phase == .quiet }.count
+        let waiting = active.filter { $0.phase == .waiting }.count
         let summary = "\(items.count) 个会话 · \(active.count) 进行中 · \(finished.count) 已完成"
         VStack(spacing: 0) {
             if items.isEmpty {
-                Button { state.show(.stats) } label: {
+                Button { state.show(.stats(nil)) } label: {
                     HStack(spacing: 12) {
-                        CodexBadge(size: 28)
+                        Image(systemName: "chart.bar.fill").font(.system(size: 22))
                         VStack(alignment: .leading, spacing: 5) {
-                            Text(state.ready ? "当前没有活跃的 Codex 会话" : "正在读取 Codex 会话…").font(.system(size: 14, weight: .bold))
+                            Text(state.ready ? "当前没有活跃会话" : "正在读取本地会话…").font(.system(size: 14, weight: .bold))
                             Text("打开用量总览").font(.system(size: 11)).foregroundStyle(Color.muted)
                         }
                         Spacer()
@@ -289,7 +331,10 @@ private struct TaskList: View {
                                 Text("进行中 \(active.count)")
                                 Spacer()
                                 if waiting > 0 {
-                                    Text("\(waiting) 个等待更新").foregroundStyle(Phase.quiet.color)
+                                    Text("\(waiting) 个待确认").foregroundStyle(Phase.waiting.color)
+                                }
+                                if quiet > 0 {
+                                    Text("\(quiet) 个等待更新").foregroundStyle(Phase.quiet.color)
                                 }
                             }.frame(height: 22).padding(.horizontal, 10)
                             ForEach(active) { SessionButton(item: $0) }
@@ -309,7 +354,7 @@ private struct TaskList: View {
                             }
                         }
                     }
-                    .id(active.map(\.key))
+                    .id(active.map(\.id))
                 }.scrollIndicators(.never).scrollBounceBehavior(.basedOnSize)
                     .frame(height: state.listHeight)
             }
@@ -324,6 +369,8 @@ private struct SessionButton: View {
     @State private var hovering = false
 
     private var clickHint: String {
+        if item.provider == .claude && item.phase == .waiting { return "查看本次审批请求" }
+        if item.provider != .codex { return "复制 " + item.provider.fullName + " 恢复命令" }
         switch item.origin {
         case .cli: return "回到 Codex 所在终端"
         case .desktop: return "在桌面端打开对话"
@@ -332,11 +379,11 @@ private struct SessionButton: View {
     }
     var body: some View {
         let accent = item.phase.color
-        let highlighted = item.phase == .thinking
+        let highlighted = item.phase == .thinking || item.phase == .waiting
         let removable = item.phase == .completed || item.phase == .quiet
         Button { state.open(item) } label: {
             HStack(spacing: 10) {
-                CodexBadge(size: 28)
+                Badge(provider: item.provider, size: 28)
                 VStack(spacing: 3) {
                     HStack(spacing: 8) {
                         if let label = item.origin.badge {
@@ -345,7 +392,7 @@ private struct SessionButton: View {
                                 .background(.white.opacity(0.13), in: RoundedRectangle(cornerRadius: 4))
                                 .layoutPriority(2)
                         }
-                        Text(state.privateTitles ? "Codex" : item.label)
+                        Text(state.privateTitles ? item.provider.fullName : item.label)
                             .font(.system(size: 13.5, weight: .bold))
                         Spacer(minLength: 0)
                         Text(item.displayModel + "  | " + item.elapsed).foregroundStyle(Color.muted)
@@ -359,7 +406,7 @@ private struct SessionButton: View {
                         }
                         Text(item.phase.rawValue).foregroundStyle(accent).layoutPriority(1)
                         Text("·").foregroundStyle(Color.dim)
-                        Text(state.privateTitles && item.phase.isActive && item.phase != .quiet ? "Codex" : item.summary)
+                        Text(state.privateTitles && item.phase.isActive && item.phase != .quiet ? item.provider.fullName : item.summary)
                             .font(.system(size: 11.5, weight: .medium)).foregroundStyle(Color.muted)
                         Spacer(minLength: 0)
                         if item.tokens > 0 {
@@ -389,11 +436,11 @@ private struct SessionButton: View {
             }
         }
         .contextMenu {
-            if item.origin == .cli {
+            if item.provider == .codex && item.origin == .cli {
                 Button("重新选择终端…") { state.open(item, choose: true) }
             }
-            Button("复制恢复会话命令") { state.resume(item.key) }
-            Button("查看用量") { state.show(.stats) }
+            Button("复制恢复会话命令") { state.resume(item.provider, item.key) }
+            Button("查看用量") { state.show(.stats(item.provider)) }
             if let url = item.file, FileManager.default.fileExists(atPath: url.path) {
                 Button("在访达中显示记录") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
             }

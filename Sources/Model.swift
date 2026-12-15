@@ -9,16 +9,83 @@ enum Codex {
     static let writerLocks = roots[0].deletingLastPathComponent().appendingPathComponent("thread-writer-locks")
 }
 
+enum Provider: String, CaseIterable, Identifiable, Codable {
+    case claude, deepseek, codex, gravity
+    var id: Self { self }
+
+    var name: String {
+        switch self {
+        case .claude: return "Claude"
+        case .deepseek: return "DeepSeek"
+        case .codex: return "Codex"
+        case .gravity: return "Antigravity"
+        }
+    }
+
+    var fullName: String {
+        switch self {
+        case .claude: return "Claude Code"
+        case .deepseek: return "DeepSeek Harness"
+        default: return name
+        }
+    }
+
+    var roots: [URL] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        switch self {
+        case .claude: return [home.appendingPathComponent(".claude/projects")]
+        case .deepseek: return [home.appendingPathComponent(".dsh/sessions")]
+        case .gravity: return ["antigravity-cli", "antigravity", "antigravity-ide"].map {
+            home.appendingPathComponent(".gemini/\($0)")
+        }
+        case .codex: return Codex.roots
+        }
+    }
+
+    var priceKey: String { "prices." + rawValue }
+}
+
 enum Phase: String, Codable {
-    case thinking = "思考中", working = "工作中", quiet = "等待更新", completed = "已完成", idle = "已结束"
+    case waiting = "待确认", thinking = "思考中", working = "工作中", quiet = "等待更新", completed = "已完成", idle = "已结束"
 
     var isActive: Bool { self != .completed && self != .idle }
 }
 
-struct Usage: Codable, Equatable {
-    var total = 0
+struct CostRates {
+    var input: Double
+    var cache: Double
+    var output: Double
 
-    static func + (lhs: Self, rhs: Self) -> Self { Self(total: lhs.total + rhs.total) }
+    init?(_ values: [String]) {
+        let numbers = values.compactMap { Double($0.replacingOccurrences(of: ",", with: ".")) }
+        guard numbers.count == 3, numbers.allSatisfy({ $0.isFinite && $0 >= 0 && $0 < 1_000_000 }) else { return nil }
+        (input, cache, output) = (numbers[0], numbers[1], numbers[2])
+    }
+}
+
+struct Usage: Codable, Equatable {
+    var input = 0
+    var cached = 0
+    var output = 0
+    var total = 0
+    var unknown = 0
+
+    static func + (lhs: Self, rhs: Self) -> Self {
+        Self(input: lhs.input + rhs.input, cached: lhs.cached + rhs.cached,
+             output: lhs.output + rhs.output, total: lhs.total + rhs.total, unknown: lhs.unknown + rhs.unknown)
+    }
+
+    func limited(to count: Int) -> Usage {
+        let limit = max(0, min(count, total))
+        let billable = input + cached + output
+        guard billable <= limit else { return Usage(total: limit, unknown: limit) }
+        return Usage(input: input, cached: cached, output: output, total: limit, unknown: limit - billable)
+    }
+
+    func cost(_ rates: CostRates?) -> Double? {
+        guard let rates, total > 0, unknown < total else { return nil }
+        return (Double(input) * rates.input + Double(cached) * rates.cache + Double(output) * rates.output) / 1_000_000
+    }
 }
 
 typealias Days = [Date: Usage]
@@ -29,6 +96,17 @@ extension Dictionary where Key == Date, Value == Usage {
         return reduce(into: Usage()) { result, pair in
             if pair.key >= start && pair.key <= today { result = result + pair.value }
         }
+    }
+}
+
+struct Quota: Codable, Equatable {
+    let used: Double
+    let reset: Date?
+    let recorded: Date
+
+    var remaining: Int? {
+        guard (reset ?? recorded.addingTimeInterval(3600)) > Date() else { return nil }
+        return max(0, min(100, Int((100 - used).rounded())))
     }
 }
 
@@ -57,8 +135,10 @@ enum CodexOrigin: String, Codable {
 }
 
 struct Session: Identifiable, Codable, Equatable {
-    static func id(for key: String) -> String { "codex:" + key }
-    var id: String { Self.id(for: key) }
+    var source: Provider?
+    var provider: Provider { source ?? .codex }
+    var id: String { provider.rawValue + ":" + key }
+    var archiveKey: String { provider == .codex ? key : id }
     var key: String
     var title = ""
     var model = ""
@@ -77,19 +157,20 @@ struct Session: Identifiable, Codable, Equatable {
     var label: String {
         if !title.isEmpty { return title }
         if !cwd.isEmpty { return URL(fileURLWithPath: cwd).lastPathComponent }
-        return "Codex"
+        return provider.fullName
     }
 
     var displayModel: String {
-        let name = model.isEmpty ? "Codex" : model.replacingOccurrences(of: "gpt-", with: "GPT-")
+        let name = model.isEmpty ? provider.fullName : model.replacingOccurrences(of: "gpt-", with: "GPT-")
         return effort.isEmpty ? name : name + " · " + effort.capitalized
     }
 
     var summary: String {
         if !action.isEmpty { return action }
         switch phase {
-        case .thinking: return "Codex 正在思考与规划…"
-        case .working: return "Codex 正在处理任务"
+        case .waiting: return "请在原会话中确认"
+        case .thinking: return "\(provider.fullName) 正在思考与规划…"
+        case .working: return "\(provider.fullName) 正在处理任务"
         case .quiet: return "暂未收到新日志，仍在监听"
         case .completed:
             let date = finishedAt ?? updated
@@ -114,10 +195,11 @@ struct SourceStats: Equatable {
     var days: Days = [:]
     var model = ""
     var modelDate = Date.distantPast
+    var weekly: Quota?
+    var fiveHour: Quota?
     var estimatedDates = 0
     var missingUsage = 0
     var errors = 0
-    var storageError = false
 
     var total: Int { days.values.reduce(0) { $0 + $1.total } }
 
@@ -127,13 +209,18 @@ struct SourceStats: Equatable {
 }
 
 struct Snapshot {
-    var stats = SourceStats()
+    var sources: [Provider: SourceStats] = [:]
+    var storageError = false
     var tasks: [Session] = []
     var updated = Date()
     var indexing = false
     var newlyFinished: [Session] = []
 
     var today: Date { Calendar.current.startOfDay(for: updated) }
+    var online: Int { sources.values.filter(\.detected).count }
+    var combined: Days {
+        sources.values.reduce(into: Days()) { $0.merge($1.days, uniquingKeysWith: +) }
+    }
 }
 
 extension Int {

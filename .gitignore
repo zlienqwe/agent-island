@@ -12,7 +12,12 @@ xcuserdata/
 *.log
 *.jsonl
 *.jsonl.zst
+*.jsonl.zstd
 *.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.sock
 history-v*.plist
 tasks-v*.plist
 

@@ -11,6 +11,6 @@ xcrun swiftc -O -swift-version 5 -target "$(uname -m)-apple-macosx26.0" \
     -Xcc "-I$zstd/include" -import-objc-header Sources/Bridge.h "$zstd/lib/libzstd.a" \
     Sources/*.swift -o "$app/Contents/MacOS/AgentIsland"
 cp Info.plist "$app/Contents/"
-cp Resources/* "$app/Contents/Resources/"
+cp Resources/Island.icns Resources/{claude,codex,deepseek,gravity}.png "$app/Contents/Resources/"
 cp "$zstd/LICENSE" "$app/Contents/Resources/zstd-LICENSE"
 codesign --sign - "$app"

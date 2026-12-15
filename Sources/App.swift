@@ -2,7 +2,14 @@ import AppKit
 import SwiftUI
 
 enum Page: Equatable {
-    case compact, tasks, stats, settings
+    case compact, tasks, stats(Provider?), review(UUID), settings
+
+    var collapsesOnExit: Bool {
+        switch self {
+        case .tasks, .stats: return true
+        default: return false
+        }
+    }
 }
 
 final class Island: ObservableObject {
@@ -37,12 +44,30 @@ final class Island: ObservableObject {
     var layout: (() -> Void)?
     let navigation = TerminalNavigation()
     let monitor = Monitor()
+    let channel = PermissionChannel()
+    @Published var reviews: [Review] = [] { didSet { layout?() } }
     var lastPage = Page.tasks
     var hold = Date.distantPast
     var suppressHover = false
     var ready = false
 
-    var sessions: [Session] { snapshot.tasks }
+    var sessions: [Session] {
+        guard !reviews.isEmpty else { return snapshot.tasks }
+        var tasks = snapshot.tasks
+        for review in reviews {
+            if let index = tasks.firstIndex(where: { $0.provider == .claude && $0.key == review.sessionID }) {
+                tasks[index].phase = .waiting
+                tasks[index].finishedAt = nil
+                tasks[index].action = review.reason
+            } else {
+                tasks.append(Session(source: .claude, key: review.sessionID, cwd: review.cwd,
+                                     phase: .waiting, action: review.reason, started: review.deadline.addingTimeInterval(-100),
+                                     updated: review.deadline.addingTimeInterval(-100)))
+            }
+        }
+        return tasks.sorted { $0.phase == .waiting && $1.phase != .waiting }
+    }
+
     var activeSessions: [Session] { sessions.filter { $0.phase.isActive } }
 
     var completedSessions: [Session] { sessions.filter { $0.phase == .completed } }
@@ -58,7 +83,7 @@ final class Island: ObservableObject {
     var reminderLabel: String {
         guard let first = recent.first else { return "" }
         if recent.count > 1 { return "\(recent.count) 个任务已完成" }
-        return privateTitles ? "Codex 任务已完成" : "已完成 · " + first.label
+        return privateTitles ? first.provider.fullName + " 任务已完成" : "已完成 · " + first.label
     }
 
     func dismiss(_ items: [Session]) {
@@ -73,7 +98,7 @@ final class Island: ObservableObject {
             guard let self else { return }
             ready = true
             snapshot = snap
-            if !snap.indexing { navigation.retainBindings(for: snap.tasks) }
+            if !snap.indexing { navigation.retainBindings(for: snap.tasks.filter { $0.provider == .codex }) }
             if !recent.isEmpty {
                 recent.removeAll { task in !snap.tasks.contains { $0.id == task.id && $0.finishedAt == task.finishedAt } }
             }
@@ -84,12 +109,23 @@ final class Island: ObservableObject {
             hideReminder = hide
             DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: hide)
         }
+        channel.onRequest = { [weak self] request in
+            guard let self else { return }
+            reviews.append(request)
+            if reviews.count == 1 {
+                show(privateTitles ? .tasks : .review(request.id))
+            }
+        }
+        channel.onFinish = { [weak self] id in self?.finish(id) }
+        channel.start()
         monitor.refresh()
     }
 
     func show(_ target: Page) {
         hold = Date().addingTimeInterval(1.1)
-        if target == .settings && page != .settings { lastPage = page }
+        if target == .settings && page != .settings {
+            lastPage = page.collapsesOnExit ? page : .tasks
+        }
         if target == .compact {
             pinned = false
             suppressHover = true
@@ -97,9 +133,27 @@ final class Island: ObservableObject {
         if page != target { page = target }
     }
 
+    func finish(_ id: UUID) {
+        reviews.removeAll { $0.id == id }
+        if page == .review(id) {
+            if !privateTitles, let first = reviews.first { show(.review(first.id)) }
+            else { show(.tasks) }
+        }
+    }
+
+    func choose(_ request: Review, _ choice: Decision) {
+        guard page == .review(request.id), reviews.contains(where: { $0.id == request.id }) else { return }
+        request.decide(choice)
+        finish(request.id)
+    }
+
     func copy(_ text: String, message: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+        showNotice(message)
+    }
+
+    private func showNotice(_ message: String) {
         notice = message
         hold = Date().addingTimeInterval(2)
         layout?()
@@ -109,34 +163,48 @@ final class Island: ObservableObject {
     }
 
     func open(_ item: Session, choose: Bool = false) {
-        if item.origin == .cli {
+        if let review = reviews.first(where: { item.provider == .claude && $0.sessionID == item.key }) {
+            show(.review(review.id))
+            return
+        }
+        if item.provider == .codex, item.origin == .cli {
             navigation.open(item, choose: choose) { [weak self] outcome in
                 guard let self else { return }
                 switch outcome {
                 case .focused:
                     if !pinned && page == .tasks { show(.compact) }
                 case .cancelled: break
-                case .unavailable: resume(item.key, message: "未定位到终端，已复制 codex resume 命令")
-                case .copy: resume(item.key)
-                case .permissionDenied: resume(item.key, message: "请在系统设置中允许自动化控制终端，已复制恢复命令")
-                case .unsupported: resume(item.key, message: "该终端暂不支持定位标签页，已复制恢复命令")
-                case .failed: resume(item.key, message: "未能选中终端标签页，已复制恢复命令")
+                case .unavailable: resume(.codex, item.key, message: "未定位到终端，已复制 codex resume 命令")
+                case .copy: resume(.codex, item.key)
+                case .permissionDenied: resume(.codex, item.key, message: "请在系统设置中允许自动化控制终端，已复制恢复命令")
+                case .unsupported: resume(.codex, item.key, message: "该终端暂不支持定位标签页，已复制恢复命令")
+                case .failed: resume(.codex, item.key, message: "未能选中终端标签页，已复制恢复命令")
                 }
                 layout?()
             }
             return
         }
-        if item.origin == .desktop, UUID(uuidString: item.key) != nil,
+        if item.provider == .codex, item.origin == .desktop, UUID(uuidString: item.key) != nil,
            let url = URL(string: "codex://threads/\(item.key)"), NSWorkspace.shared.open(url) {
             if !pinned { show(.compact) }
             return
         }
-        resume(item.key)
+        resume(item.provider, item.key)
     }
 
-    func resume(_ id: String, message: String = "已复制恢复会话命令") {
-        guard !id.isEmpty, id.range(of: #"^[a-zA-Z0-9_\-]+$"#, options: .regularExpression) != nil else { return }
-        copy("codex resume " + id, message: message)
+    func resume(_ provider: Provider, _ id: String, message: String = "已复制恢复会话命令") {
+        let prefix: String
+        switch provider {
+        case .claude: prefix = "claude --resume"
+        case .codex: prefix = "codex resume"
+        case .deepseek: prefix = "dsh --profile tui --resume"
+        case .gravity: prefix = "agy --conversation"
+        }
+        guard id.range(of: #"^[a-zA-Z0-9][a-zA-Z0-9_-]*\z"#, options: .regularExpression) != nil else {
+            showNotice("会话标识不支持直接恢复")
+            return
+        }
+        copy(prefix + " " + id, message: message)
     }
 }
 
@@ -145,6 +213,21 @@ private final class IslandPanel: NSPanel {
     override var canBecomeMain: Bool { false }
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
     override func animationResizeTime(_ newFrame: NSRect) -> TimeInterval { 0.18 }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+           let editor = firstResponder as? NSTextView {
+            switch event.charactersIgnoringModifiers {
+            case "a": editor.selectAll(nil)
+            case "c": editor.copy(nil)
+            case "v": editor.paste(nil)
+            case "x": editor.cut(nil)
+            default: return super.performKeyEquivalent(with: event)
+            }
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
 private final class IslandHost<Content: View>: NSHostingView<Content> {
@@ -231,9 +314,20 @@ private final class Delegate: NSObject, NSApplicationDelegate {
         }
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(resumeSession(_:)),
             name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
+        NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+            guard let self, event.window === panel else { return event }
+            if case .review = state.page { panel.makeKey() }
+            return event
+        }
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, panel.isKeyWindow else { return event }
-            if event.keyCode == 53 { state.show(.compact); return nil }
+            let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
+            if case .review(let id) = state.page, let review = state.reviews.first(where: { $0.id == id }) {
+                if event.isARepeat { return event }
+                if event.keyCode == 53 && flags.isEmpty { state.choose(review, .deny); return nil }
+                if flags == .command && event.keyCode == 36 { state.choose(review, .allow); return nil }
+                if flags == .command && event.charactersIgnoringModifiers == "d" { state.choose(review, .deferToClient); return nil }
+            } else if event.keyCode == 53 { state.show(.compact); return nil }
             return event
         }
     }
@@ -283,12 +377,15 @@ private final class Delegate: NSObject, NSApplicationDelegate {
         case .tasks:
             width = 550
             height = top + 8 + state.listHeight + 48
-        case .stats:
+        case .stats(let provider):
             width = 550
-            height = top + 390
+            height = top + (provider == nil ? 600 : 510)
+        case .review:
+            width = 510
+            height = top + 340
         case .settings:
             width = 550
-            height = top + 146
+            height = top + 485
         }
         let size = CGSize(width: min(width, screen.frame.width), height: min(height, screen.frame.height - 40))
         let rect = NSRect(x: (screen.frame.midX - size.width / 2).rounded(), y: screen.frame.maxY - size.height,
@@ -309,7 +406,7 @@ private final class Delegate: NSObject, NSApplicationDelegate {
         if changed {
             switch state.page {
             case .settings: panel.makeKeyAndOrderFront(nil)
-            case .compact: panel.resignKey()
+            case .review, .compact: panel.resignKey()
             default: break
             }
         }
@@ -325,7 +422,7 @@ private final class Delegate: NSObject, NSApplicationDelegate {
             guard state.page == .compact, state.hoverEnabled, !state.suppressHover else { return }
             delay = 0.16
         } else {
-            guard !state.pinned, !state.navigation.busy, state.page == .tasks || state.page == .stats else { return }
+            guard !state.pinned, !state.navigation.busy, state.page.collapsesOnExit else { return }
             delay = max(0.5, state.hold.timeIntervalSinceNow)
         }
         let work = DispatchWorkItem { [weak self] in
@@ -354,16 +451,21 @@ private final class Delegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func tasks() { state.show(.tasks) }
-    @objc private func stats() { state.show(.stats) }
+    @objc private func stats() { state.show(.stats(nil)) }
     @objc private func settings() { state.show(.settings) }
     @objc private func quit() { NSApp.terminate(nil) }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        for review in state.reviews { review.decide(.deferToClient) }
+        state.channel.close()
+    }
 }
 
 @main
 struct AgentIsland {
     static func main() {
-        if CommandLine.arguments.dropFirst().first == "--claude-permission" {
-            print("{}")
+        if CommandLine.arguments.dropFirst().first == PermissionChannel.flag {
+            print(PermissionChannel.respond())
             return
         }
         let app = NSApplication.shared

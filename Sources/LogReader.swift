@@ -11,12 +11,15 @@ extension Dictionary where Key == String, Value == Any {
 struct History: Codable {
     var days: Days = [:]
     var model = ""
+    var weekly: Quota?
+    var fiveHour: Quota?
 
     var total: Int { days.values.reduce(0) { $0 + $1.total } }
 
-    mutating func add(_ amount: Int, on date: Date) {
-        guard amount > 0, date != .distantPast else { return }
-        days[Calendar.current.startOfDay(for: date), default: Usage()].total += amount
+    mutating func add(_ usage: Usage, on date: Date) {
+        guard usage.total > 0, date != .distantPast else { return }
+        let day = Calendar.current.startOfDay(for: date)
+        days[day] = (days[day] ?? Usage()) + usage
     }
 
     mutating func reconcile(to expected: Int, on date: Date) -> Bool {
@@ -24,11 +27,11 @@ struct History: Codable {
         var excess = total - expected
         if excess == 0 { return false }
         if excess < 0 {
-            add(-excess, on: date)
+            add(Usage(total: -excess, unknown: -excess), on: date)
         } else {
             for day in days.keys.sorted(by: >) where excess > 0 {
                 let amount = days[day]?.total ?? 0
-                days[day] = amount > excess ? Usage(total: amount - excess) : nil
+                days[day] = amount > excess ? days[day]?.limited(to: amount - excess) : nil
                 excess -= min(excess, amount)
             }
         }
@@ -109,7 +112,7 @@ final class LogReader {
     private(set) var hasState = false
     private var turnID = ""
     private var history = History()
-    private var checkpoint = 0
+    private var checkpoint = Usage()
     private var pending = History()
     private var seen = Set<String>()
     private var offset = 0
@@ -140,14 +143,19 @@ final class LogReader {
         offset = try readLines(url, offset: offset) { line in
             guard !line.isEmpty else { return }
             let head = line.prefix(180)
-            if historic {
+            if historic && session.provider == .codex {
                 guard Self.markers.contains(where: { head.range(of: $0) != nil }) else { return }
-            } else if line.count > 4096 && Self.thinkingMarkers.contains(where: { head.range(of: $0) != nil }) {
+            } else if session.provider == .codex && line.count > 4096 && Self.thinkingMarkers.contains(where: { head.range(of: $0) != nil }) {
                 phase(.thinking)
                 return
             }
             guard let row = (try? JSONSerialization.jsonObject(with: line)) as? JSON else { return }
-            codex(row)
+            switch session.provider {
+            case .codex: codex(row)
+            case .claude: claude(row)
+            case .deepseek: deepseek(row)
+            case .gravity: gravity(row)
+            }
         }
         history.model = session.model
         session.tokens = result.total
@@ -159,23 +167,36 @@ final class LogReader {
         return copy
     }
 
-    private func tokens(_ data: JSON) -> Int {
-        let total = data.int("total_tokens")
-        return total > 0 ? total : data.int("input_tokens") + data.int("output_tokens")
+    private func codexUsage(_ data: JSON) -> Usage {
+        let input = data.int("input_tokens")
+        let cached = min(input, data.int("cached_input_tokens"))
+        let output = data.int("output_tokens")
+        let total = max(input + output, data.int("total_tokens"))
+        return Usage(input: input - cached, cached: cached, output: output,
+                     total: total, unknown: max(0, total - input - output))
     }
 
     // Both log formats can report the same cumulative thread total.
-    private func account(_ total: Int, at stamp: Date) {
-        guard total > checkpoint else { return }
-        var delta = total - checkpoint
-        for day in pending.days.keys.sorted() {
-            let used = min(delta, pending.days[day]?.total ?? 0)
-            history.add(used, on: day)
-            delta -= used
+    private func account(_ current: Usage, at stamp: Date) {
+        guard current.total > checkpoint.total else { return }
+        let delta = current.total - checkpoint.total
+        var remaining = delta
+        if pending.days.isEmpty {
+            let usage = Usage(input: max(0, current.input - checkpoint.input),
+                              cached: max(0, current.cached - checkpoint.cached),
+                              output: max(0, current.output - checkpoint.output), total: delta)
+            history.add(usage.limited(to: delta), on: stamp)
+        } else {
+            for day in pending.days.keys.sorted() {
+                guard let usage = pending.days[day] else { continue }
+                let counted = usage.limited(to: remaining)
+                history.add(counted, on: day)
+                remaining -= counted.total
+            }
+            pending.days.removeAll()
+            history.add(Usage(total: remaining, unknown: remaining), on: stamp)
         }
-        pending.days.removeAll()
-        history.add(delta, on: stamp)
-        checkpoint = total
+        checkpoint = current
     }
 
     private func codex(_ row: JSON) {
@@ -194,13 +215,13 @@ final class LogReader {
             session.effort = p.string("effort")
         case "token_usage_record":
             let stamp = time(row.string("timestamp"))
-            let running = tokens(p.object("thread_token_usage"))
+            let running = codexUsage(p.object("thread_token_usage"))
             let response = p.string("response_id")
             let unique = response.isEmpty || seen.insert(response).inserted
-            if running > 0 {
+            if running.total > 0 {
                 account(running, at: stamp)
             } else if unique {
-                pending.add(tokens(p.object("usage")), on: stamp)
+                pending.add(codexUsage(p.object("usage")), on: stamp)
             }
             if !p.string("model").isEmpty { session.model = p.string("model") }
         case "event_msg":
@@ -229,8 +250,21 @@ final class LogReader {
             case "shutdown_complete" where session.phase != .completed:
                 phase(.idle)
             case "token_count":
-                let total = tokens(p.object("info").object("total_token_usage"))
-                account(total, at: time(row.string("timestamp")))
+                let total = codexUsage(p.object("info").object("total_token_usage"))
+                let stamp = time(row.string("timestamp"))
+                account(total, at: stamp)
+                let limits = p.object("rate_limits")
+                for key in ["primary", "secondary"] {
+                    let value = limits.object(key)
+                    guard let percent = value["used_percent"] as? Double, (0...100).contains(percent) else { continue }
+                    let reset = value.int("resets_at")
+                    let quota = Quota(used: percent, reset: reset > 0 ? Date(timeIntervalSince1970: Double(reset)) : nil, recorded: stamp)
+                    switch value.int("window_minutes") {
+                    case 300: history.fiveHour = quota
+                    case 10080: history.weekly = quota
+                    default: break
+                    }
+                }
             default: break
             }
         case "response_item":
@@ -244,6 +278,101 @@ final class LogReader {
             default: break
             }
         default: break
+        }
+    }
+
+    private func claude(_ row: JSON) {
+        let message = row.object("message")
+        let parts = message["content"] as? [JSON] ?? []
+        switch row.string("type") {
+        case "ai-title", "custom-title":
+            let title = row.string("customTitle") + row.string("aiTitle")
+            if !title.isEmpty { session.title = title.singleLine }
+        case "user":
+            if row["isMeta"] as? Bool == true { return }
+            if !row.string("cwd").isEmpty { session.cwd = row.string("cwd") }
+            if parts.first?.string("type") != "tool_result" {
+                session.started = time(row.string("timestamp"))
+                let text = message["content"] as? String ?? parts.first?.string("text") ?? ""
+                if session.title.isEmpty { session.title = text.singleLine }
+                phase(.thinking, starting: true)
+            } else {
+                phase(.thinking)
+            }
+        case "assistant":
+            let stamp = time(row.string("timestamp"))
+            if !message.string("model").isEmpty { session.model = message.string("model") }
+            session.effort = row.string("effort")
+            let data = message.object("usage")
+            let id = message.string("id")
+            if !data.isEmpty && (id.isEmpty || seen.insert(id).inserted) {
+                let input = data.int("input_tokens") + data.int("cache_creation_input_tokens")
+                let read = data.int("cache_read_input_tokens")
+                let output = data.int("output_tokens")
+                history.add(Usage(input: input, cached: read, output: output, total: input + read + output), on: stamp)
+            }
+            if let tool = parts.last(where: { $0.string("type") == "tool_use" }) {
+                phase(.working, tool.string("name"))
+            } else if ["end_turn", "stop_sequence"].contains(message.string("stop_reason")) {
+                phase(.completed, at: stamp)
+            } else if message.string("stop_reason") == "max_tokens" {
+                phase(.idle)
+            } else if parts.last?.string("type") == "thinking" {
+                phase(.thinking)
+            } else {
+                phase(.working)
+            }
+        case "system" where row.string("subtype") == "turn_duration" && session.phase.isActive:
+            phase(.completed, at: time(row.string("timestamp")))
+        default: break
+        }
+    }
+
+    private func deepseek(_ row: JSON) {
+        let data = row.object("data")
+        switch row.string("type") {
+        case "session": session.cwd = row.string("cwd")
+        case "session/title": session.title = data.string("title").singleLine
+        case "model/selection": session.model = data.string("model")
+        case "turn/start":
+            session.started = Date(timeIntervalSince1970: Double(row.int("time")) / 1000)
+            phase(.thinking, starting: true)
+        case "step/start", "tool/result", "approval/decided": phase(.thinking)
+        case "tool/call": phase(.working, data.string("name"))
+        case "approval/asked": phase(.waiting, data.string("toolName"))
+        case "turn/end":
+            let reason = data.object("reason").string("kind")
+            let stamp = Date(timeIntervalSince1970: Double(row.int("time")) / 1000)
+            phase(reason == "completed" ? .completed : .idle, at: stamp)
+        case "assistant/message":
+            let u = data.object("usage")
+            let input = u.int("inputTokens")
+            let read = u.int("cacheReadTokens")
+            let output = u.int("outputTokens")
+            let total = u.int("totalTokens")
+            let count = total > 0 ? total : input + read + output
+            let usage = Usage(input: input, cached: read, output: output, total: count)
+            history.add(usage.limited(to: count),
+                        on: Date(timeIntervalSince1970: Double(row.int("time")) / 1000))
+            phase(.working)
+        default: break
+        }
+    }
+
+    private func gravity(_ row: JSON) {
+        let stamp = time(row.string("created_at"))
+        if !row.string("model").isEmpty { session.model = row.string("model") }
+        if row.string("type") == "USER_INPUT" {
+            session.started = stamp
+            phase(.thinking, starting: true)
+        } else if row.string("type") == "PLANNER_RESPONSE" {
+            let input = row.int("input_tokens")
+            let cache = row.int("cache_read_tokens")
+            let output = row.int("output_tokens")
+            history.add(Usage(input: input, cached: cache, output: output, total: input + cache + output), on: stamp)
+            let calls = row["tool_calls"] as? [JSON] ?? []
+            if let tool = calls.first { phase(.working, tool.string("name")) }
+            else { phase(row.string("status") == "DONE" ? .completed : .thinking, at: stamp) }
         }
     }
 }

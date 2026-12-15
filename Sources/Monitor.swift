@@ -110,14 +110,15 @@ final class Monitor {
     private let lookback: TimeInterval = 3600
     private let quietAfter: TimeInterval = 600
     private let taskFile = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("Agent Island/tasks-v1.plist")
+        .appendingPathComponent("Agent Island/tasks-v2.plist")
     private let cacheFile = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("local.agentisland.monitor/history-v2-\(TimeZone.current.secondsFromGMT()).plist")
+        .appendingPathComponent("local.agentisland.monitor/history-v3-\(TimeZone.current.secondsFromGMT()).plist")
     private var archive = TaskArchive()
     private var archiveDirty = false
     private var storageError = false
     private var nextTaskSave = Date.distantPast
     private var archiveReadable = true
+    private var liveFiles = Set<URL>()
     private var readers = [URL: FileState]()
     private var cache = [String: Cached]()
     private var records = [String: Record]()
@@ -144,9 +145,13 @@ final class Monitor {
 
     private func load() {
         let decoder = PropertyListDecoder()
-        if fm.fileExists(atPath: taskFile.path) {
-            do { archive = try decoder.decode(TaskArchive.self, from: Data(contentsOf: taskFile)) }
-            catch {
+        let legacy = taskFile.deletingLastPathComponent().appendingPathComponent("tasks-v1.plist")
+        let file = fm.fileExists(atPath: taskFile.path) ? taskFile : legacy
+        if fm.fileExists(atPath: file.path) {
+            do {
+                archive = try decoder.decode(TaskArchive.self, from: Data(contentsOf: file))
+                archiveDirty = file == legacy
+            } catch {
                 storageError = true
                 archiveReadable = false
             }
@@ -156,27 +161,18 @@ final class Monitor {
             }
         } else {
             let defaults = UserDefaults.standard
-            for id in defaults.stringArray(forKey: "completedIDs") ?? [] where id.hasPrefix("codex:") {
-                archive.legacy.insert(String(id.dropFirst(6)))
+            for id in defaults.stringArray(forKey: "completedIDs") ?? [] {
+                archive.legacy.insert(id.hasPrefix("codex:") ? String(id.dropFirst(6)) : id)
             }
             let removed = defaults.dictionary(forKey: "dismissedCompletions") as? [String: Date] ?? [:]
-            for (id, date) in removed where id.hasPrefix("codex:") {
-                archive.dismissed[String(id.dropFirst(6))] = date
+            for (id, date) in removed {
+                archive.dismissed[id.hasPrefix("codex:") ? String(id.dropFirst(6)) : id] = date
             }
             archiveDirty = true
         }
         if let data = try? Data(contentsOf: cacheFile),
            let values = try? decoder.decode([String: Cached].self, from: data) {
             cache = values
-        } else {
-            let old = cacheFile.deletingLastPathComponent()
-                .appendingPathComponent("history-v1-\(TimeZone.current.secondsFromGMT()).plist")
-            if let data = try? Data(contentsOf: old),
-               let values = try? decoder.decode([String: Cached].self, from: data) {
-                cache = values.filter { !$0.value.error && $0.value.history.days.count == 1
-                    && $0.value.tokenCount == $0.value.history.total }
-                dirty = true
-            }
         }
         loaded = true
     }
@@ -196,10 +192,10 @@ final class Monitor {
         queue.async { [self] in
             for item in items where item.phase == .completed || item.phase == .quiet {
                 let stamp = item.finishedAt ?? item.updated
-                if let current = archive.rows[item.key], (current.finishedAt ?? current.updated) > stamp { continue }
-                archive.dismissed[item.key] = stamp
-                archive.legacy.remove(item.key)
-                archive.rows[item.key] = nil
+                if let current = archive.rows[item.archiveKey], (current.finishedAt ?? current.updated) > stamp { continue }
+                archive.dismissed[item.archiveKey] = stamp
+                archive.legacy.remove(item.archiveKey)
+                archive.rows[item.archiveKey] = nil
                 archiveDirty = true
             }
             saveTasks()
@@ -226,16 +222,17 @@ final class Monitor {
     private func tasks(at now: Date) -> [Session] {
         archive.rows.values.map { item in
             var task = item
-            if task.phase.isActive && now.timeIntervalSince(task.updated) >= quietAfter {
+            if task.phase.isActive && now.timeIntervalSince(task.updated) >= (task.phase == .waiting ? 1800 : quietAfter) {
                 task.phase = .quiet
                 task.action = ""
             }
             return task
         }.sorted {
+            if ($0.phase == .waiting) != ($1.phase == .waiting) { return $0.phase == .waiting }
             if $0.phase.isActive != $1.phase.isActive { return $0.phase.isActive }
             let left = $0.phase.isActive ? $0.started : $0.updated
             let right = $1.phase.isActive ? $1.started : $1.updated
-            return left == right ? $0.key < $1.key : left > right
+            return left == right ? $0.id < $1.id : left > right
         }
     }
 
@@ -245,23 +242,30 @@ final class Monitor {
             let now = Date()
             let before = archive
             var snapshot = Snapshot(updated: now)
-            if Codex.roots.contains(where: { fm.isReadableFile(atPath: $0.path) }) {
-                scanCodex(&snapshot)
+            for provider in Provider.allCases where provider.roots.contains(where: { fm.isReadableFile(atPath: $0.path) }) {
+                if provider == .codex {
+                    scanCodex(&snapshot)
+                } else {
+                    scanLocal(provider, &snapshot)
+                }
             }
+            readers = readers.filter { liveFiles.contains($0.key) }
+            liveFiles.removeAll(keepingCapacity: true)
             if before != archive { archiveDirty = true }
             if force || now >= nextTaskSave || before.rows.count != archive.rows.count ||
                 before.legacy != archive.legacy || !snapshot.newlyFinished.isEmpty ||
                 before.rows.contains(where: { $0.value.finishedAt != archive.rows[$0.key]?.finishedAt }) {
                 saveTasks()
             }
-            snapshot.stats.storageError = storageError
+            snapshot.storageError = storageError
             snapshot.tasks = tasks(at: now)
 
             if dirty && now >= nextSave {
                 dirty = !save(cache, to: cacheFile)
                 nextSave = now.addingTimeInterval(30)
             }
-            if force || lastPublished?.tasks != snapshot.tasks || lastPublished?.stats != snapshot.stats
+            if force || lastPublished?.tasks != snapshot.tasks || lastPublished?.sources != snapshot.sources
+                || lastPublished?.storageError != snapshot.storageError
                 || lastPublished?.indexing != snapshot.indexing || !snapshot.newlyFinished.isEmpty
                 || now.timeIntervalSince(lastPublished?.updated ?? .distantPast) >= 60
                 || lastPublished?.today != snapshot.today {
@@ -298,6 +302,8 @@ final class Monitor {
 
     private func accumulate(_ history: History, date: Date, into info: inout SourceStats) {
         info.add(history.days)
+        if let quota = history.weekly, quota.recorded > (info.weekly?.recorded ?? .distantPast) { info.weekly = quota }
+        if let quota = history.fiveHour, quota.recorded > (info.fiveHour?.recorded ?? .distantPast) { info.fiveHour = quota }
         if history.days.isEmpty { info.missingUsage += 1 }
         if date >= info.modelDate, !history.model.isEmpty {
             info.model = history.model
@@ -306,7 +312,7 @@ final class Monitor {
     }
 
     private func collect(_ session: Session, _ snapshot: inout Snapshot) {
-        let key = session.key
+        let key = session.archiveKey
         let old = archive.rows[key]
         let retained = archive.legacy.remove(key) != nil || old != nil
         let stamp = session.finishedAt ?? session.updated
@@ -326,12 +332,152 @@ final class Monitor {
             }
         } else if session.phase.isActive {
             if let finished = old?.finishedAt, session.started <= finished { return }
-            guard retained || locked.contains(key) || snapshot.updated.timeIntervalSince(session.updated) < quietAfter else { return }
+            guard retained || (session.provider == .codex && locked.contains(key))
+                || snapshot.updated.timeIntervalSince(session.updated) < (session.phase == .waiting ? 1800 : quietAfter) else { return }
             archive.rows[key] = session
             archive.dismissed[key] = nil
         } else {
             archive.rows[key] = nil
         }
+    }
+
+    private func fileSessions(_ provider: Provider) -> [Session] {
+        var paths: [String: URL] = [:]
+        let root = provider.roots[0]
+        if provider == .claude {
+            for url in files(root, matching: { $0.pathExtension == "jsonl" }) {
+                let key = url.deletingPathExtension().lastPathComponent
+                if let other = paths[key], modified(other) > modified(url) { continue }
+                paths[key] = url
+            }
+        } else {
+            var versions = [String: Int]()
+            for url in files(root, matching: { $0.lastPathComponent.hasPrefix("session.") }) {
+                let file = url.pathExtension == "zstd" ? url.deletingPathExtension() : url
+                guard file.pathExtension == "jsonl" else { continue }
+                let name = file.deletingPathExtension().lastPathComponent
+                let version: Int
+                if name == "session" {
+                    version = 0
+                } else if name.hasPrefix("session.v"), let n = Int(name.dropFirst(9)), n > 0 {
+                    version = n
+                } else { continue }
+                let key = url.deletingLastPathComponent().lastPathComponent
+                if let prior = versions[key], let previous = paths[key] {
+                    if prior > version || (prior == version && modified(previous) >= modified(url)) { continue }
+                }
+                versions[key] = version
+                paths[key] = url
+            }
+        }
+        return paths.map { Session(source: provider, key: $0.key, updated: modified($0.value), file: $0.value) }
+    }
+
+    private func gravitySessions(_ info: inout SourceStats, killed: inout Set<String>) -> [Session] {
+        var sessions = [String: Session]()
+        var logs = [String: URL]()
+        for root in Provider.gravity.roots {
+            let db = root.appendingPathComponent("conversation_summaries.db")
+            let sql = """
+                SELECT conversation_id,title,status,strftime('%s',last_modified_time),
+                       strftime('%s',last_user_input_time),not_fully_idle,killed FROM conversation_summaries
+                """
+            if fm.fileExists(atPath: db.path), !query(db, sql, { row in
+                let key = row.text(0)
+                let date = row.date(3)
+                if let last = sessions[key], last.updated >= date { return }
+                let running = row.text(2).contains("RUNNING") || row.number(5) == 1
+                if row.number(6) != 0 { killed.insert(key) } else { killed.remove(key) }
+                let phase: Phase = killed.contains(key) ? .idle : (running ? .working : .completed)
+                sessions[key] = Session(source: .gravity, key: key, title: row.text(1).singleLine,
+                                        phase: phase,
+                                        started: row.number(4) > 0 ? row.date(4) : date, updated: date)
+            }) { info.errors += 1 }
+            let brain = root.appendingPathComponent("brain")
+            for dir in (try? fm.contentsOfDirectory(at: brain, includingPropertiesForKeys: nil)) ?? [] {
+                let folder = dir.appendingPathComponent(".system_generated/logs")
+                let key = dir.lastPathComponent
+                for name in ["transcript_full.jsonl", "transcript.jsonl"] {
+                    let file = folder.appendingPathComponent(name)
+                    if fm.fileExists(atPath: file.path) {
+                        if let previous = logs[key], modified(previous) >= modified(file) { break }
+                        logs[key] = file
+                        break
+                    }
+                }
+            }
+        }
+        for (key, url) in logs where sessions[key] == nil {
+            sessions[key] = Session(source: .gravity, key: key, updated: modified(url))
+        }
+        return sessions.map { key, row in
+            var session = row
+            session.file = logs[key]
+            return session
+        }
+    }
+
+    private func scanLocal(_ provider: Provider, _ snapshot: inout Snapshot) {
+        var info = SourceStats(detected: true)
+        var killed = Set<String>()
+        let items = provider == .gravity ? gravitySessions(&info, killed: &killed) : fileSessions(provider)
+        info.sessions = items.count
+        var deadline: Date?
+        for var task in items.sorted(by: { $0.updated > $1.updated }) {
+            let fileDate = task.file.map(modified) ?? task.updated
+            let stamp = max(fileDate, task.updated)
+            let tracked = archive.rows[task.archiveKey]?.phase.isActive == true ||
+                archive.legacy.contains(task.archiveKey) || snapshot.updated.timeIntervalSince(stamp) <= lookback
+            if let file = task.file {
+                if !tracked, let saved = cache[task.id], saved.updated == fileDate, !saved.error {
+                    accumulate(saved.history, date: stamp, into: &info)
+                    continue
+                }
+                if !tracked {
+                    if let deadline, Date() >= deadline {
+                        snapshot.indexing = true
+                        continue
+                    }
+                    if deadline == nil { deadline = Date().addingTimeInterval(0.12) }
+                }
+                guard let reader = read(task) else {
+                    info.errors += 1
+                    info.missingUsage += 1
+                    if provider == .gravity && task.phase != .idle { collect(task, &snapshot) }
+                    continue
+                }
+                let history = reader.result
+                accumulate(history, date: stamp, into: &info)
+                if tracked {
+                    liveFiles.insert(file)
+                } else {
+                    cache[task.id] = Cached(tokenCount: history.total, updated: fileDate, history: history, error: false)
+                    dirty = true
+                    readers[file] = nil
+                }
+                let detail = reader.session
+                if provider != .gravity {
+                    guard reader.hasState else { continue }
+                    task = detail
+                    task.updated = fileDate
+                } else {
+                    task.model = detail.model
+                    task.tokens = detail.tokens
+                    if !killed.contains(task.key) && reader.hasState && (task.phase == .idle || fileDate > task.updated.addingTimeInterval(2)
+                        || (task.phase.isActive && detail.phase.isActive)) {
+                        task.phase = detail.phase
+                        task.action = detail.action
+                        task.updated = stamp
+                        task.finishedAt = detail.finishedAt
+                        task.started = detail.started
+                    }
+                }
+            } else {
+                info.missingUsage += 1
+            }
+            collect(task, &snapshot)
+        }
+        snapshot.sources[provider] = info
     }
 
     private func codexRecords(_ now: Date) -> Bool {
@@ -344,8 +490,8 @@ final class Monitor {
         let full = now.timeIntervalSince(refreshDate) >= 180 || now < refreshDate
         var requested = current.subtracting(locked)
         if full {
-            requested = current.union(archive.legacy)
-            requested.formUnion(archive.rows.values.filter { $0.phase.isActive }.map(\.key))
+            requested = current.union(archive.legacy.filter { !$0.contains(":") })
+            requested.formUnion(archive.rows.values.filter { $0.provider == .codex && $0.phase.isActive }.map(\.key))
         }
         let since = Int((full ? now.addingTimeInterval(-lookback) : lastQuery.addingTimeInterval(-5)).timeIntervalSince1970)
         let ids = requested.compactMap { UUID(uuidString: $0)?.uuidString.lowercased() }
@@ -410,7 +556,7 @@ final class Monitor {
         if full {
             records = found
             refreshDate = now
-            cache = cache.filter { records[$0.key] != nil && !$0.value.error }
+            cache = cache.filter { ($0.key.contains(":") || records[$0.key] != nil) && !$0.value.error }
             watched.removeAll()
             rebuild = true
         } else {
@@ -445,6 +591,7 @@ final class Monitor {
     }
 
     private func indexHistory(_ snapshot: inout Snapshot) {
+        var incomplete = false
         var info = SourceStats()
         let deadline = Date().addingTimeInterval(0.15)
         for record in records.values where !watched.contains(record.key) {
@@ -470,14 +617,15 @@ final class Monitor {
                 cache[record.key] = Cached(tokenCount: record.tokens, updated: record.date, history: history, error: failed)
                 dirty = true
             } else {
-                snapshot.indexing = true
+                incomplete = true
             }
             if history.model.isEmpty { history.model = record.model }
             if history.reconcile(to: record.tokens, on: record.date) { info.estimatedDates += 1 }
             accumulate(history, date: record.date, into: &info)
         }
         backgroundStats = info
-        rebuild = snapshot.indexing
+        rebuild = incomplete
+        if incomplete { snapshot.indexing = true }
     }
 
     private func latestTurns() -> [String: LatestTurn] {
@@ -509,7 +657,6 @@ final class Monitor {
         if !success { info.errors += 1 }
         info.sessions = max(records.count, recordCount)
         info.missingUsage += info.sessions - records.count
-        var liveFiles = Set<URL>()
         let turns = latestTurns()
         for key in watched {
             guard let record = records[key] else { continue }
@@ -543,7 +690,6 @@ final class Monitor {
             if history.model.isEmpty { history.model = record.model }
             accumulate(history, date: record.date, into: &info)
         }
-        readers = readers.filter { liveFiles.contains($0.key) }
-        snapshot.stats = info
+        snapshot.sources[.codex] = info
     }
 }
